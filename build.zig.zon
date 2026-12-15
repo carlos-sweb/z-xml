@@ -1,0 +1,14 @@
+.{
+    .name = .zxml,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.0",
+    .fingerprint = 0xeb739e9599241cf4,
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "include/",
+        "src/",
+        "LICENSE",
+        "README.md",
+    },
+}
