@@ -11,10 +11,11 @@ pub const NodeKind = ast.NodeKind;
 pub const Attribute = ast.Attribute;
 pub const XmlDecl = ast.XmlDecl;
 pub const ParseError = parser.ParseError;
+pub const StringifyError = serializer.StringifyError;
 pub const StringifyOptions = serializer.StringifyOptions;
 
 pub const parse = parser.parse;
 pub const stringify = serializer.stringify;
 
-pub const version = "0.1.0";
+pub const version = "0.1.1";
 pub const abi_version: u32 = 1;

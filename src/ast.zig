@@ -49,6 +49,7 @@ pub const Document = struct {
     /// Top-level misc nodes (comments / PIs) before and after root.
     prolog_misc: std.ArrayListUnmanaged(*Node) = .empty,
     epilog_misc: std.ArrayListUnmanaged(*Node) = .empty,
+    node_count: usize = 0,
 
     pub fn init(backing: Allocator) Document {
         return .{

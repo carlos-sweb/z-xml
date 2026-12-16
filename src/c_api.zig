@@ -1,11 +1,11 @@
-//! Zero-libc C-ABI v1 for libzxml.
+//! Zero-libc C-ABI v1 for libzxml (hardened FFI boundary).
 const std = @import("std");
 const zxml = @import("root.zig");
 
 const alloc = std.heap.smp_allocator;
 
 pub const ZXmlStr = extern struct {
-    ptr: [*]const u8,
+    ptr: ?[*]const u8,
     len: usize,
 };
 
@@ -24,6 +24,7 @@ pub export fn zxml_version() callconv(.c) [*:0]const u8 {
 }
 
 pub export fn zxml_parse(input: ?[*]const u8, input_len: usize) callconv(.c) ?*zxml.Document {
+    if (input == null and input_len > 0) return null;
     const slice: []const u8 = if (input) |p| p[0..input_len] else "";
     const doc_ptr = alloc.create(zxml.Document) catch return null;
     doc_ptr.* = zxml.parse(alloc, slice) catch {
@@ -41,16 +42,18 @@ pub export fn zxml_free(doc: ?*zxml.Document) callconv(.c) void {
 
 pub export fn zxml_stringify(doc: ?*const zxml.Document, indent_spaces: usize, include_decl: bool) callconv(.c) ZXmlStr {
     const d = doc orelse return empty_str;
+    const clamped = @min(indent_spaces, zxml.limits.max_indent_spaces);
     const s = zxml.stringify(alloc, d, .{
-        .indent_spaces = indent_spaces,
+        .indent_spaces = clamped,
         .include_declaration = include_decl,
     }) catch return empty_str;
     return if (s.len == 0) empty_str else .{ .ptr = s.ptr, .len = s.len };
 }
 
 pub export fn zxml_string_free(s: ZXmlStr) callconv(.c) void {
+    const p = s.ptr orelse return;
     if (s.len == 0) return;
-    alloc.free(s.ptr[0..s.len]);
+    alloc.free(p[0..s.len]);
 }
 
 pub export fn zxml_doc_root(doc: ?*const zxml.Document) callconv(.c) ?*const zxml.Node {

@@ -30,11 +30,19 @@ int main(void) {
     zxml_str_t out = zxml_stringify(doc, 0, true);
     assert(out.len > 0);
     zxml_string_free(out);
+
+    /* Huge indent_spaces must clamp safely without overflow */
+    zxml_str_t clamped = zxml_stringify(doc, 999999, false);
+    assert(clamped.len > 0);
+    zxml_string_free(clamped);
     zxml_free(doc);
 
-    /* Malformed XML must return NULL */
+    /* Malformed XML and FFI boundary NULL checks */
     const char *bad = "<a><b></a></b>";
     assert(zxml_parse(bad, strlen(bad)) == NULL);
+    assert(zxml_parse(NULL, 10) == NULL);
+    zxml_str_t null_str = { NULL, 10 };
+    zxml_string_free(null_str);
 
     printf("z-xml C-ABI assertions OK!\n");
     return 0;

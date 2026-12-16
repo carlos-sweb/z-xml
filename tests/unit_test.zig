@@ -53,3 +53,42 @@ test "reject duplicate attributes, -- in comments, ]]> in text, and xml PI targe
     try testing.expectError(error.IllegalCdataEndInText, zxml.parse(alloc, "<a>]]></a>"));
     try testing.expectError(error.InvalidPI, zxml.parse(alloc, "<?XML foo?><a/>"));
 }
+
+test "entity expansion copies slices into Document arena (no dangling scratch pointers)" {
+    const alloc = testing.allocator;
+    const xml =
+        \\<!DOCTYPE doc [
+        \\  <!ENTITY item "<child k='v'>hello world</child>">
+        \\]>
+        \\<doc>&item;</doc>
+    ;
+    var doc = try zxml.parse(alloc, xml);
+    defer doc.deinit();
+
+    const child = doc.root.?.children.items[0];
+    try testing.expectEqualStrings("child", child.name);
+    try testing.expectEqualStrings("v", child.getAttr("k").?);
+    try testing.expectEqualStrings("hello world", child.children.items[0].data);
+}
+
+test "many attributes (>16) use hash set duplicate detection" {
+    const alloc = testing.allocator;
+    const ok_xml = "<el a0='0' a1='1' a2='2' a3='3' a4='4' a5='5' a6='6' a7='7' a8='8' a9='9' a10='10' a11='11' a12='12' a13='13' a14='14' a15='15' a16='16' a17='17'/>";
+    var doc = try zxml.parse(alloc, ok_xml);
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 18), doc.root.?.attrs.items.len);
+
+    const dup_xml = "<el a0='0' a1='1' a2='2' a3='3' a4='4' a5='5' a6='6' a7='7' a8='8' a9='9' a10='10' a11='11' a12='12' a13='13' a14='14' a15='15' a16='16' a3='dup'/>";
+    try testing.expectError(error.DuplicateAttribute, zxml.parse(alloc, dup_xml));
+}
+
+test "SIMD normalizeInput handles CRLF, UTF-8 multibyte, and huge indent clamping" {
+    const alloc = testing.allocator;
+    const xml = "<root>\r\n  <msg>¡Hola mundo 🌍 con más de dieciséis bytes!</msg>\r\n</root>\r\n";
+    var doc = try zxml.parse(alloc, xml);
+    defer doc.deinit();
+
+    const out = try zxml.stringify(alloc, &doc, .{ .indent_spaces = 999_999 });
+    defer alloc.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "¡Hola mundo 🌍") != null);
+}

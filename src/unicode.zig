@@ -1,11 +1,46 @@
-//! Exact W3C XML 1.0 Fifth Edition character productions ([2], [3], [4], [4a])
-//! and UTF-8 / UTF-16 (LE/BE with BOM) normalization.
+//! Exact W3C XML 1.0 Fifth Edition character productions ([2], [3], [4], [4a]),
+//! branchless ASCII lookup tables, and SIMD-accelerated UTF-8 / UTF-16 normalization.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const Decoded = struct {
     cp: u21,
     len: u3,
+};
+
+pub const ASCII_XML_SPACE_TABLE: [128]bool = blk: {
+    var t: [128]bool = @splat(false);
+    t[0x20] = true;
+    t[0x09] = true;
+    t[0x0D] = true;
+    t[0x0A] = true;
+    break :blk t;
+};
+
+pub const ASCII_NAME_START_TABLE: [128]bool = blk: {
+    var t: [128]bool = @splat(false);
+    for ('A'..'Z' + 1) |c| t[c] = true;
+    for ('a'..'z' + 1) |c| t[c] = true;
+    t[':'] = true;
+    t['_'] = true;
+    break :blk t;
+};
+
+pub const ASCII_NAME_CHAR_TABLE: [128]bool = blk: {
+    var t = ASCII_NAME_START_TABLE;
+    for ('0'..'9' + 1) |c| t[c] = true;
+    t['-'] = true;
+    t['.'] = true;
+    break :blk t;
+};
+
+pub const ASCII_PUBID_TABLE: [128]bool = blk: {
+    var t: [128]bool = @splat(false);
+    for ('A'..'Z' + 1) |c| t[c] = true;
+    for ('a'..'z' + 1) |c| t[c] = true;
+    for ('0'..'9' + 1) |c| t[c] = true;
+    for ("\x20\x0D\x0A-'()+,./:=?;!*#@$_%") |c| t[c] = true;
+    break :blk t;
 };
 
 pub inline fn decodeUtf8(s: []const u8, pos: usize) !Decoded {
@@ -31,14 +66,24 @@ pub inline fn isXmlChar(cp: u21) bool {
 
 /// W3C XML 1.0 [3] S ::= (#x20 | #x9 | #xD | #xA)+
 pub inline fn isXmlSpace(b: u8) bool {
-    return b == 0x20 or b == 0x09 or b == 0x0D or b == 0x0A;
+    return b < 128 and ASCII_XML_SPACE_TABLE[b];
+}
+
+pub inline fn isAsciiNameStart(b: u8) bool {
+    return b < 128 and ASCII_NAME_START_TABLE[b];
+}
+
+pub inline fn isAsciiNameChar(b: u8) bool {
+    return b < 128 and ASCII_NAME_CHAR_TABLE[b];
+}
+
+pub inline fn isPubidChar(b: u8) bool {
+    return b < 128 and ASCII_PUBID_TABLE[b];
 }
 
 /// W3C XML 1.0 Fifth Edition [4] NameStartChar
 pub fn isNameStartChar(cp: u21) bool {
-    if (cp < 0x80) {
-        return (cp >= 'A' and cp <= 'Z') or (cp >= 'a' and cp <= 'z') or cp == ':' or cp == '_';
-    }
+    if (cp < 0x80) return ASCII_NAME_START_TABLE[cp];
     return switch (cp) {
         0xC0...0xD6,
         0xD8...0xF6,
@@ -59,12 +104,7 @@ pub fn isNameStartChar(cp: u21) bool {
 
 /// W3C XML 1.0 Fifth Edition [4a] NameChar
 pub fn isNameChar(cp: u21) bool {
-    if (cp < 0x80) {
-        return (cp >= 'A' and cp <= 'Z') or
-            (cp >= 'a' and cp <= 'z') or
-            (cp >= '0' and cp <= '9') or
-            cp == ':' or cp == '_' or cp == '-' or cp == '.';
-    }
+    if (cp < 0x80) return ASCII_NAME_CHAR_TABLE[cp];
     if (isNameStartChar(cp)) return true;
     return switch (cp) {
         0xB7,
@@ -78,55 +118,101 @@ pub fn isNameChar(cp: u21) bool {
 /// Decodes input (UTF-8 with optional BOM, or UTF-16 LE/BE with BOM), validates
 /// every Unicode scalar is a legal XML 1.0 `Char`, and normalizes `\r\n` and `\r`
 /// to `\n` per W3C XML 1.0 §2.11.
-pub fn normalizeInput(alloc: Allocator, raw: []const u8) ![]u8 {
-    // 1. Detect UTF-16 BOM and transcode to UTF-8 if needed
+/// Temporary UTF-16 transcode buffers are allocated in `scratch`; the returned
+/// normalized UTF-8 buffer is always owned by `doc_alloc`.
+pub fn normalizeInput(doc_alloc: Allocator, scratch: Allocator, raw: []const u8) ![]u8 {
+    // 1. Detect UTF-16 BOM and transcode to UTF-8 in `scratch` if needed
     var utf8_slice: []const u8 = raw;
-    var temp_utf8: ?[]u8 = null;
-    defer if (temp_utf8) |t| alloc.free(t);
-
     if (raw.len >= 2 and raw[0] == 0xFE and raw[1] == 0xFF) {
-        temp_utf8 = try decodeUtf16ToUtf8(alloc, raw[2..], .big);
-        utf8_slice = temp_utf8.?;
+        utf8_slice = try decodeUtf16ToUtf8(scratch, raw[2..], .big);
     } else if (raw.len >= 2 and raw[0] == 0xFF and raw[1] == 0xFE) {
-        temp_utf8 = try decodeUtf16ToUtf8(alloc, raw[2..], .little);
-        utf8_slice = temp_utf8.?;
+        utf8_slice = try decodeUtf16ToUtf8(scratch, raw[2..], .little);
     } else if (raw.len >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF) {
         utf8_slice = raw[3..];
     }
 
-    // 2. Validate UTF-8 + XML 1.0 Char + normalize \r\n / \r -> \n
+    // 2. SIMD-accelerated validation + lazy chunked `\r\n` / `\r` -> `\n` normalization.
+    // If no `\r` is encountered, we validate in place and do a single `doc_alloc.dupe`.
     var out: std.ArrayListUnmanaged(u8) = .empty;
-    errdefer out.deinit(alloc);
-    try out.ensureTotalCapacity(alloc, utf8_slice.len);
+    errdefer out.deinit(doc_alloc);
+    var has_cr = false;
+    var chunk_start: usize = 0;
+
+    const v_ascii_limit: @Vector(16, u8) = @splat(0x80);
+    const v_space: @Vector(16, u8) = @splat(0x20);
+    const v_tab: @Vector(16, u8) = @splat('\t');
+    const v_lf: @Vector(16, u8) = @splat('\n');
+    const v_false: @Vector(16, bool) = @splat(false);
+    const v_true: @Vector(16, bool) = @splat(true);
 
     var i: usize = 0;
-    while (i < utf8_slice.len) {
-        const b = utf8_slice[i];
-        if (b == '\r') {
-            try out.append(alloc, '\n');
-            i += 1;
-            if (i < utf8_slice.len and utf8_slice[i] == '\n') i += 1;
+    while (i + 16 <= utf8_slice.len) {
+        const v: @Vector(16, u8) = utf8_slice[i..][0..16].*;
+        const is_clean_ascii = @select(bool, v < v_ascii_limit, v >= v_space, v_false);
+        const is_ascii_or_tab = @select(bool, is_clean_ascii, v_true, v == v_tab);
+        const is_clean = @select(bool, is_ascii_or_tab, v_true, v == v_lf);
+        if (@reduce(.And, is_clean)) {
+            i += 16;
             continue;
         }
-        if (b < 0x80) {
-            if (!isXmlChar(b)) return error.InvalidXmlChar;
-            try out.append(alloc, b);
-            i += 1;
-            continue;
+        // Fallback: process the full 16-byte window in scalar to avoid re-scanning
+        const chunk_end = i + 16;
+        while (i < chunk_end and i < utf8_slice.len) {
+            try stepScalar(doc_alloc, utf8_slice, &i, &out, &has_cr, &chunk_start);
         }
-        const d = try decodeUtf8(utf8_slice, i);
-        if (!isXmlChar(d.cp)) return error.InvalidXmlChar;
-        try out.appendSlice(alloc, utf8_slice[i .. i + d.len]);
-        i += d.len;
     }
 
-    return try out.toOwnedSlice(alloc);
+    while (i < utf8_slice.len) {
+        try stepScalar(doc_alloc, utf8_slice, &i, &out, &has_cr, &chunk_start);
+    }
+
+    if (!has_cr) {
+        return try doc_alloc.dupe(u8, utf8_slice);
+    }
+    if (chunk_start < utf8_slice.len) {
+        try out.appendSlice(doc_alloc, utf8_slice[chunk_start..]);
+    }
+    return try out.toOwnedSlice(doc_alloc);
+}
+
+inline fn stepScalar(
+    doc_alloc: Allocator,
+    utf8_slice: []const u8,
+    i: *usize,
+    out: *std.ArrayListUnmanaged(u8),
+    has_cr: *bool,
+    chunk_start: *usize,
+) !void {
+    const b = utf8_slice[i.*];
+    if (b == '\r') {
+        if (!has_cr.*) {
+            has_cr.* = true;
+            try out.ensureTotalCapacity(doc_alloc, utf8_slice.len);
+        }
+        if (i.* > chunk_start.*) {
+            try out.appendSlice(doc_alloc, utf8_slice[chunk_start.*..i.*]);
+        }
+        try out.append(doc_alloc, '\n');
+        i.* += 1;
+        if (i.* < utf8_slice.len and utf8_slice[i.*] == '\n') i.* += 1;
+        chunk_start.* = i.*;
+        return;
+    }
+    if (b < 0x80) {
+        if (!isXmlChar(b)) return error.InvalidXmlChar;
+        i.* += 1;
+        return;
+    }
+    const d = try decodeUtf8(utf8_slice, i.*);
+    if (!isXmlChar(d.cp)) return error.InvalidXmlChar;
+    i.* += d.len;
 }
 
 fn decodeUtf16ToUtf8(alloc: Allocator, bytes: []const u8, endian: std.builtin.Endian) ![]u8 {
     if (bytes.len % 2 != 0) return error.InvalidUtf8;
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, bytes.len / 2);
 
     var i: usize = 0;
     while (i < bytes.len) {

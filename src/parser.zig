@@ -45,8 +45,12 @@ pub fn parse(backing_alloc: Allocator, raw_input: []const u8) ParseError!ast.Doc
     var doc = ast.Document.init(backing_alloc);
     errdefer doc.deinit();
 
+    var scratch_arena = std.heap.ArenaAllocator.init(backing_alloc);
+    defer scratch_arena.deinit();
+    const scratch = scratch_arena.allocator();
+
     const alloc = doc.allocator();
-    const input = uni.normalizeInput(alloc, raw_input) catch |err| switch (err) {
+    const input = uni.normalizeInput(alloc, scratch, raw_input) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidXmlChar => return error.InvalidXmlChar,
         else => return error.InvalidUtf8,
@@ -54,17 +58,20 @@ pub fn parse(backing_alloc: Allocator, raw_input: []const u8) ParseError!ast.Doc
 
     var p = Parser{
         .alloc = alloc,
+        .scratch = scratch,
         .doc = &doc,
         .input = input,
         .pos = 0,
     };
 
     try p.parseDocument();
+    doc.node_count = p.node_count;
     return doc;
 }
 
 const Parser = struct {
     alloc: Allocator,
+    scratch: Allocator,
     doc: *ast.Document,
     input: []const u8,
     pos: usize,
@@ -268,13 +275,25 @@ const Parser = struct {
     fn parseName(self: *Parser) ParseError![]const u8 {
         if (self.atEof()) return error.InvalidName;
         const start = self.pos;
-        const first = uni.decodeUtf8(self.input, self.pos) catch return error.InvalidUtf8;
-        if (!uni.isNameStartChar(first.cp)) return error.InvalidName;
-        self.pos += first.len;
+        const b0 = self.input[self.pos];
+        if (b0 < 0x80) {
+            if (!uni.isAsciiNameStart(b0)) return error.InvalidName;
+            self.pos += 1;
+        } else {
+            const first = uni.decodeUtf8(self.input, self.pos) catch return error.InvalidUtf8;
+            if (!uni.isNameStartChar(first.cp)) return error.InvalidName;
+            self.pos += first.len;
+        }
         while (self.pos < self.input.len) {
-            const d = uni.decodeUtf8(self.input, self.pos) catch return error.InvalidUtf8;
-            if (!uni.isNameChar(d.cp)) break;
-            self.pos += d.len;
+            const b = self.input[self.pos];
+            if (b < 0x80) {
+                if (!uni.isAsciiNameChar(b)) break;
+                self.pos += 1;
+            } else {
+                const d = uni.decodeUtf8(self.input, self.pos) catch return error.InvalidUtf8;
+                if (!uni.isNameChar(d.cp)) break;
+                self.pos += d.len;
+            }
         }
         return self.input[start..self.pos];
     }
@@ -313,7 +332,7 @@ const Parser = struct {
             if (!self.skipS()) return error.InvalidDoctype;
             const pubid = try self.parseQuotedLiteral();
             for (pubid) |c| {
-                if (!isPubidChar(c)) return error.InvalidDoctype;
+                if (!uni.isPubidChar(c)) return error.InvalidDoctype;
             }
             if (!self.skipS()) return error.InvalidDoctype;
             _ = try self.parseQuotedLiteral();
@@ -392,7 +411,7 @@ const Parser = struct {
             self.pos += 1;
 
             if (!is_pe and !self.entities.contains(name)) {
-                try self.entities.put(self.alloc, name, .{ .value = expanded, .is_external = false });
+                try self.entities.put(self.scratch, name, .{ .value = expanded, .is_external = false });
             }
         } else if (self.startsWith("SYSTEM") or self.startsWith("PUBLIC")) {
             try self.skipExternalId();
@@ -409,7 +428,7 @@ const Parser = struct {
             self.pos += 1;
 
             if (!is_pe and !self.entities.contains(name)) {
-                try self.entities.put(self.alloc, name, .{ .value = "", .is_external = true, .is_unparsed = is_unparsed });
+                try self.entities.put(self.scratch, name, .{ .value = "", .is_external = true, .is_unparsed = is_unparsed });
             }
         } else {
             return error.InvalidDoctype;
@@ -418,9 +437,10 @@ const Parser = struct {
 
     /// Processes an internal entity declaration value: expands `&#...;` char refs,
     /// validates `&Name;` syntax, and rejects `%` (WFC: PEs in Internal Subset).
+    /// Allocated in `self.scratch` (never retained in `Document.arena`).
     fn processEntityValue(self: *Parser, raw: []const u8) ParseError![]const u8 {
         var out: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer out.deinit(self.alloc);
+        errdefer out.deinit(self.scratch);
 
         var i: usize = 0;
         while (i < raw.len) {
@@ -430,22 +450,22 @@ const Parser = struct {
                     const cref = try parseCharRefAt(raw, i);
                     var ubuf: [4]u8 = undefined;
                     const ulen = std.unicode.utf8Encode(cref.cp, &ubuf) catch return error.InvalidCharRef;
-                    try out.appendSlice(self.alloc, ubuf[0..ulen]);
+                    try out.appendSlice(self.scratch, ubuf[0..ulen]);
                     i = cref.next;
                 } else {
                     // Validate `&Name;` syntax; keep literal for expansion on reference
                     const semi = std.mem.indexOfScalarPos(u8, raw, i + 1, ';') orelse return error.InvalidEntityRef;
                     const ename = raw[i + 1 .. semi];
                     if (!isValidName(ename)) return error.InvalidEntityRef;
-                    try out.appendSlice(self.alloc, raw[i .. semi + 1]);
+                    try out.appendSlice(self.scratch, raw[i .. semi + 1]);
                     i = semi + 1;
                 }
             } else {
-                try out.append(self.alloc, raw[i]);
+                try out.append(self.scratch, raw[i]);
                 i += 1;
             }
         }
-        return try out.toOwnedSlice(self.alloc);
+        return try out.toOwnedSlice(self.scratch);
     }
 
     /// W3C XML 1.0 §3.2 [45]-[51]: `<!ELEMENT S Name S contentspec S? '>'`
@@ -614,9 +634,15 @@ const Parser = struct {
     fn parseNmtoken(self: *Parser) ParseError!void {
         const start = self.pos;
         while (self.pos < self.input.len) {
-            const d = uni.decodeUtf8(self.input, self.pos) catch return error.InvalidUtf8;
-            if (!uni.isNameChar(d.cp)) break;
-            self.pos += d.len;
+            const b = self.input[self.pos];
+            if (b < 0x80) {
+                if (!uni.isAsciiNameChar(b)) break;
+                self.pos += 1;
+            } else {
+                const d = uni.decodeUtf8(self.input, self.pos) catch return error.InvalidUtf8;
+                if (!uni.isNameChar(d.cp)) break;
+                self.pos += d.len;
+            }
         }
         if (self.pos == start) return error.InvalidDoctype;
     }
@@ -651,7 +677,7 @@ const Parser = struct {
             if (!self.skipS()) return error.InvalidDoctype;
             const pubid = try self.parseQuotedLiteral();
             for (pubid) |c| {
-                if (!isPubidChar(c)) return error.InvalidDoctype;
+                if (!uni.isPubidChar(c)) return error.InvalidDoctype;
             }
             const had_s = self.skipS();
             if (had_s and (self.peek() == '"' or self.peek() == '\'')) {
@@ -677,6 +703,7 @@ const Parser = struct {
         const elem = try self.newNode(.element, tag_name, "");
 
         // Attributes: (S Attribute)* S?
+        var attr_set: std.StringHashMapUnmanaged(void) = .empty;
         while (!self.atEof()) {
             const had_s = self.skipS();
             if (self.startsWith("/>")) {
@@ -689,8 +716,23 @@ const Parser = struct {
             }
             if (!had_s) return error.UnexpectedToken;
 
-            const attr_name = try self.parseName();
-            if (elem.hasAttr(attr_name)) return error.DuplicateAttribute;
+            const raw_attr_name = try self.parseName();
+            if (elem.attrs.items.len < 16) {
+                if (elem.hasAttr(raw_attr_name)) return error.DuplicateAttribute;
+            } else {
+                if (attr_set.count() == 0) {
+                    try attr_set.ensureTotalCapacity(self.scratch, 32);
+                    for (elem.attrs.items) |existing| {
+                        attr_set.putAssumeCapacity(existing.name, {});
+                    }
+                }
+                const gop = try attr_set.getOrPut(self.scratch, raw_attr_name);
+                if (gop.found_existing) return error.DuplicateAttribute;
+            }
+            const attr_name = if (self.entity_stack.items.len > 0)
+                try self.alloc.dupe(u8, raw_attr_name)
+            else
+                raw_attr_name;
             _ = self.skipS();
             if (self.peek() != '=') return error.UnexpectedToken;
             self.pos += 1;
@@ -720,18 +762,27 @@ const Parser = struct {
         if (q != '"' and q != '\'') return error.UnexpectedToken;
         self.pos += 1;
         const start = self.pos;
+        var needs_norm = false;
         while (self.pos < self.input.len and self.input[self.pos] != q) {
-            if (self.input[self.pos] == '<') return error.UnescapedLessThanInAttr;
+            const c = self.input[self.pos];
+            if (c == '<') return error.UnescapedLessThanInAttr;
+            if (c == '&' or c == '\t' or c == '\n' or c == '\r') needs_norm = true;
             self.pos += 1;
         }
         if (self.pos >= self.input.len) return error.UnexpectedEof;
         const raw = self.input[start..self.pos];
         self.pos += 1; // consume closing quote
 
-        var out: std.ArrayListUnmanaged(u8) = .empty;
-        errdefer out.deinit(self.alloc);
-        try self.expandAttrValue(raw, &out);
-        return try out.toOwnedSlice(self.alloc);
+        // Zero-copy fast-path when no normalization is needed and not inside a scratch entity
+        if (!needs_norm) {
+            if (self.entity_stack.items.len == 0) return raw;
+            return try self.alloc.dupe(u8, raw);
+        }
+
+        var tmp: std.ArrayListUnmanaged(u8) = .empty;
+        try tmp.ensureTotalCapacity(self.scratch, raw.len);
+        try self.expandAttrValue(raw, &tmp);
+        return try self.alloc.dupe(u8, tmp.items);
     }
 
     fn expandAttrValue(self: *Parser, raw: []const u8, out: *std.ArrayListUnmanaged(u8)) ParseError!void {
@@ -740,21 +791,21 @@ const Parser = struct {
             const c = raw[i];
             if (c == '<') return error.UnescapedLessThanInAttr;
             if (c == '\t' or c == '\n' or c == '\r') {
-                try out.append(self.alloc, ' ');
+                try out.append(self.scratch, ' ');
                 i += 1;
             } else if (c == '&') {
                 if (i + 1 < raw.len and raw[i + 1] == '#') {
                     const cref = try parseCharRefAt(raw, i);
                     var ubuf: [4]u8 = undefined;
                     const ulen = std.unicode.utf8Encode(cref.cp, &ubuf) catch return error.InvalidCharRef;
-                    try out.appendSlice(self.alloc, ubuf[0..ulen]);
+                    try out.appendSlice(self.scratch, ubuf[0..ulen]);
                     i = cref.next;
                 } else {
                     const semi = std.mem.indexOfScalarPos(u8, raw, i + 1, ';') orelse return error.InvalidEntityRef;
                     const ename = raw[i + 1 .. semi];
                     if (!isValidName(ename)) return error.InvalidEntityRef;
                     if (predefinedEntity(ename)) |val| {
-                        try out.appendSlice(self.alloc, val);
+                        try out.appendSlice(self.scratch, val);
                     } else if (self.entities.get(ename)) |edef| {
                         if (edef.is_external) return error.InvalidEntityRef;
                         try self.pushEntity(ename, edef.value.len);
@@ -766,25 +817,36 @@ const Parser = struct {
                     i = semi + 1;
                 }
             } else {
-                try out.append(self.alloc, c);
+                const chunk_start = i;
                 i += 1;
+                while (i < raw.len) : (i += 1) {
+                    const ch = raw[i];
+                    if (ch == '<' or ch == '&' or ch == '\t' or ch == '\n' or ch == '\r') break;
+                }
+                try out.appendSlice(self.scratch, raw[chunk_start..i]);
             }
         }
     }
 
+    fn flushTextBuf(self: *Parser, parent: *ast.Node, text_buf: *std.ArrayListUnmanaged(u8)) ParseError!void {
+        if (text_buf.items.len == 0) return;
+        self.node_count += 1;
+        if (self.node_count > limits.max_nodes) return error.NodeLimitExceeded;
+        const owned = try self.alloc.dupe(u8, text_buf.items);
+        const n = try self.alloc.create(ast.Node);
+        n.* = .{ .kind = .text, .name = "", .data = owned };
+        try parent.children.append(self.alloc, n);
+        text_buf.items.len = 0;
+    }
+
     fn parseContent(self: *Parser, parent: *ast.Node, expect_close: bool) ParseError!void {
         var text_buf: std.ArrayListUnmanaged(u8) = .empty;
-        defer text_buf.deinit(self.alloc);
 
         while (!self.atEof()) {
             const c = self.input[self.pos];
             if (c == '<') {
                 // Flush pending text
-                if (text_buf.items.len > 0) {
-                    const t = try self.newNode(.text, "", try self.alloc.dupe(u8, text_buf.items));
-                    try parent.children.append(self.alloc, t);
-                    text_buf.items.len = 0;
-                }
+                try self.flushTextBuf(parent, &text_buf);
                 if (self.startsWith("</")) {
                     if (!expect_close) return error.UnexpectedToken;
                     return;
@@ -803,7 +865,7 @@ const Parser = struct {
                     const cref = try parseCharRefAt(self.input, self.pos);
                     var ubuf: [4]u8 = undefined;
                     const ulen = std.unicode.utf8Encode(cref.cp, &ubuf) catch return error.InvalidCharRef;
-                    try text_buf.appendSlice(self.alloc, ubuf[0..ulen]);
+                    try text_buf.appendSlice(self.scratch, ubuf[0..ulen]);
                     self.pos = cref.next;
                 } else {
                     const semi = std.mem.indexOfScalarPos(u8, self.input, self.pos + 1, ';') orelse return error.InvalidEntityRef;
@@ -812,7 +874,7 @@ const Parser = struct {
                     self.pos = semi + 1;
 
                     if (predefinedEntity(ename)) |val| {
-                        try text_buf.appendSlice(self.alloc, val);
+                        try text_buf.appendSlice(self.scratch, val);
                     } else if (self.entities.get(ename)) |edef| {
                         if (edef.is_unparsed) return error.InvalidEntityRef;
                         if (!edef.is_external) {
@@ -820,11 +882,7 @@ const Parser = struct {
                             defer _ = self.entity_stack.pop();
                             // If entity replacement contains markup or `&`, parse it recursively as content!
                             if (std.mem.indexOfAny(u8, edef.value, "<&") != null) {
-                                if (text_buf.items.len > 0) {
-                                    const t = try self.newNode(.text, "", try self.alloc.dupe(u8, text_buf.items));
-                                    try parent.children.append(self.alloc, t);
-                                    text_buf.items.len = 0;
-                                }
+                                try self.flushTextBuf(parent, &text_buf);
                                 const saved_input = self.input;
                                 const saved_pos = self.pos;
                                 self.input = edef.value;
@@ -835,7 +893,7 @@ const Parser = struct {
                                 }
                                 try self.parseContent(parent, false);
                             } else {
-                                try text_buf.appendSlice(self.alloc, edef.value);
+                                try text_buf.appendSlice(self.scratch, edef.value);
                             }
                         }
                     } else if (!self.has_external_dtd or self.standalone_yes) {
@@ -843,17 +901,26 @@ const Parser = struct {
                     }
                 }
             } else {
-                // W3C §2.4: `]]>` is strictly forbidden in character data!
-                if (c == ']' and self.startsWith("]]>")) return error.IllegalCdataEndInText;
-                try text_buf.append(self.alloc, c);
-                self.pos += 1;
+                const text_start = self.pos;
+                while (self.pos < self.input.len) {
+                    const ch = self.input[self.pos];
+                    if (ch == '<' or ch == '&') break;
+                    // W3C §2.4: `]]>` is strictly forbidden in character data!
+                    if (ch == ']' and self.startsWith("]]>")) return error.IllegalCdataEndInText;
+                    self.pos += 1;
+                }
+                const chunk = self.input[text_start..self.pos];
+                if (text_buf.items.len == 0 and (self.atEof() or self.input[self.pos] == '<')) {
+                    // Zero-copy fast-path when no entities/char-refs are present (`newNode` dupes if inside entity)
+                    const t = try self.newNode(.text, "", chunk);
+                    try parent.children.append(self.alloc, t);
+                } else {
+                    try text_buf.appendSlice(self.scratch, chunk);
+                }
             }
         }
 
-        if (text_buf.items.len > 0) {
-            const t = try self.newNode(.text, "", try self.alloc.dupe(u8, text_buf.items));
-            try parent.children.append(self.alloc, t);
-        }
+        try self.flushTextBuf(parent, &text_buf);
     }
 
     fn pushEntity(self: *Parser, name: []const u8, add_bytes: usize) ParseError!void {
@@ -865,14 +932,24 @@ const Parser = struct {
         if (self.entity_expansions > limits.max_entity_expansions) return error.EntityExpansionLimitExceeded;
         self.expanded_bytes += add_bytes;
         if (self.expanded_bytes > limits.max_expanded_bytes) return error.EntityExpansionLimitExceeded;
-        try self.entity_stack.append(self.alloc, name);
+        try self.entity_stack.append(self.scratch, name);
     }
 
     fn newNode(self: *Parser, kind: ast.NodeKind, name: []const u8, data: []const u8) ParseError!*ast.Node {
         self.node_count += 1;
         if (self.node_count > limits.max_nodes) return error.NodeLimitExceeded;
+        // Lifetime safety: when expanding an entity (`self.input` points into `scratch`),
+        // copy any slice into `doc.allocator()` so no AST node ever points into `scratch`.
+        const owned_name = if (self.entity_stack.items.len > 0 and name.len > 0)
+            try self.alloc.dupe(u8, name)
+        else
+            name;
+        const owned_data = if (self.entity_stack.items.len > 0 and data.len > 0)
+            try self.alloc.dupe(u8, data)
+        else
+            data;
         const n = try self.alloc.create(ast.Node);
-        n.* = .{ .kind = kind, .name = name, .data = data };
+        n.* = .{ .kind = kind, .name = owned_name, .data = owned_data };
         return n;
     }
 };
@@ -923,21 +1000,25 @@ fn parseCharRefAt(s: []const u8, start: usize) ParseError!CharRef {
 
 fn isValidName(s: []const u8) bool {
     if (s.len == 0) return false;
-    const first = uni.decodeUtf8(s, 0) catch return false;
-    if (!uni.isNameStartChar(first.cp)) return false;
-    var i: usize = first.len;
+    var i: usize = 0;
+    if (s[0] < 0x80) {
+        if (!uni.isAsciiNameStart(s[0])) return false;
+        i = 1;
+    } else {
+        const first = uni.decodeUtf8(s, 0) catch return false;
+        if (!uni.isNameStartChar(first.cp)) return false;
+        i = first.len;
+    }
     while (i < s.len) {
-        const d = uni.decodeUtf8(s, i) catch return false;
-        if (!uni.isNameChar(d.cp)) return false;
-        i += d.len;
+        const b = s[i];
+        if (b < 0x80) {
+            if (!uni.isAsciiNameChar(b)) return false;
+            i += 1;
+        } else {
+            const d = uni.decodeUtf8(s, i) catch return false;
+            if (!uni.isNameChar(d.cp)) return false;
+            i += d.len;
+        }
     }
     return true;
-}
-
-fn isPubidChar(c: u8) bool {
-    if (std.ascii.isAlphanumeric(c)) return true;
-    return switch (c) {
-        0x20, 0x0D, 0x0A, '-', '\'', '(', ')', '+', ',', '.', '/', ':', '=', '?', ';', '!', '*', '#', '@', '$', '_', '%' => true,
-        else => false,
-    };
 }

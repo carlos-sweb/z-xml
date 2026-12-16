@@ -1,16 +1,26 @@
-//! Well-formed W3C XML 1.0 serializer with optional indentation.
+//! Well-formed W3C XML 1.0 serializer with depth/overflow protection and chunked escaping.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
+const limits = @import("limits.zig");
+
+pub const StringifyError = error{
+    DepthLimitExceeded,
+    OutOfMemory,
+};
 
 pub const StringifyOptions = struct {
     indent_spaces: usize = 0,
     include_declaration: bool = false,
 };
 
-pub fn stringify(alloc: Allocator, doc: *const ast.Document, opts: StringifyOptions) ![]u8 {
+pub fn stringify(alloc: Allocator, doc: *const ast.Document, opts: StringifyOptions) StringifyError![]u8 {
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
+
+    const indent = @min(opts.indent_spaces, limits.max_indent_spaces);
+    const est = std.math.mul(usize, doc.node_count, 24) catch 4096;
+    try out.ensureTotalCapacity(alloc, @max(@as(usize, 64), @min(est, 1024 * 1024)));
 
     if (opts.include_declaration or doc.decl != null) {
         const d = doc.decl orelse ast.XmlDecl{};
@@ -26,11 +36,11 @@ pub fn stringify(alloc: Allocator, doc: *const ast.Document, opts: StringifyOpti
             try out.appendSlice(alloc, if (sa) " standalone=\"yes\"" else " standalone=\"no\"");
         }
         try out.appendSlice(alloc, "?>");
-        if (opts.indent_spaces > 0) try out.append(alloc, '\n');
+        if (indent > 0) try out.append(alloc, '\n');
     }
 
     if (doc.root) |root| {
-        try writeNode(alloc, &out, root, 0, opts);
+        try writeNode(alloc, &out, root, 0, indent);
     }
     return try out.toOwnedSlice(alloc);
 }
@@ -40,12 +50,14 @@ fn writeNode(
     out: *std.ArrayListUnmanaged(u8),
     node: *const ast.Node,
     depth: usize,
-    opts: StringifyOptions,
-) Allocator.Error!void {
+    indent_spaces: usize,
+) StringifyError!void {
+    if (depth > limits.max_depth) return error.DepthLimitExceeded;
     switch (node.kind) {
         .element => {
-            if (opts.indent_spaces > 0 and depth > 0) {
-                try out.appendNTimes(alloc, ' ', depth * opts.indent_spaces);
+            if (indent_spaces > 0 and depth > 0) {
+                const pad = std.math.mul(usize, depth, indent_spaces) catch return error.OutOfMemory;
+                try out.appendNTimes(alloc, ' ', pad);
             }
             try out.append(alloc, '<');
             try out.appendSlice(alloc, node.name);
@@ -58,7 +70,7 @@ fn writeNode(
             }
             if (node.children.items.len == 0) {
                 try out.appendSlice(alloc, "/>");
-                if (opts.indent_spaces > 0) try out.append(alloc, '\n');
+                if (indent_spaces > 0) try out.append(alloc, '\n');
                 return;
             }
             try out.append(alloc, '>');
@@ -68,17 +80,18 @@ fn writeNode(
                 }
                 break :blk false;
             };
-            if (opts.indent_spaces > 0 and has_elem_child) try out.append(alloc, '\n');
+            if (indent_spaces > 0 and has_elem_child) try out.append(alloc, '\n');
             for (node.children.items) |ch| {
-                try writeNode(alloc, out, ch, depth + 1, opts);
+                try writeNode(alloc, out, ch, depth + 1, indent_spaces);
             }
-            if (opts.indent_spaces > 0 and has_elem_child) {
-                try out.appendNTimes(alloc, ' ', depth * opts.indent_spaces);
+            if (indent_spaces > 0 and has_elem_child) {
+                const pad = std.math.mul(usize, depth, indent_spaces) catch return error.OutOfMemory;
+                try out.appendNTimes(alloc, ' ', pad);
             }
             try out.appendSlice(alloc, "</");
             try out.appendSlice(alloc, node.name);
             try out.append(alloc, '>');
-            if (opts.indent_spaces > 0) try out.append(alloc, '\n');
+            if (indent_spaces > 0) try out.append(alloc, '\n');
         },
         .text => try escapeText(alloc, out, node.data),
         .cdata => {
@@ -103,28 +116,42 @@ fn writeNode(
     }
 }
 
-fn escapeText(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
-    for (s) |c| {
-        switch (c) {
-            '&' => try out.appendSlice(alloc, "&amp;"),
-            '<' => try out.appendSlice(alloc, "&lt;"),
-            '>' => try out.appendSlice(alloc, "&gt;"),
-            else => try out.append(alloc, c),
+fn escapeText(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) Allocator.Error!void {
+    var chunk_start: usize = 0;
+    for (s, 0..) |c, i| {
+        const repl: ?[]const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            else => null,
+        };
+        if (repl) |r| {
+            if (i > chunk_start) try out.appendSlice(alloc, s[chunk_start..i]);
+            try out.appendSlice(alloc, r);
+            chunk_start = i + 1;
         }
     }
+    if (chunk_start < s.len) try out.appendSlice(alloc, s[chunk_start..]);
 }
 
-fn escapeAttr(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
-    for (s) |c| {
-        switch (c) {
-            '&' => try out.appendSlice(alloc, "&amp;"),
-            '<' => try out.appendSlice(alloc, "&lt;"),
-            '>' => try out.appendSlice(alloc, "&gt;"),
-            '"' => try out.appendSlice(alloc, "&quot;"),
-            '\t' => try out.appendSlice(alloc, "&#x9;"),
-            '\n' => try out.appendSlice(alloc, "&#xA;"),
-            '\r' => try out.appendSlice(alloc, "&#xD;"),
-            else => try out.append(alloc, c),
+fn escapeAttr(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) Allocator.Error!void {
+    var chunk_start: usize = 0;
+    for (s, 0..) |c, i| {
+        const repl: ?[]const u8 = switch (c) {
+            '&' => "&amp;",
+            '<' => "&lt;",
+            '>' => "&gt;",
+            '"' => "&quot;",
+            '\t' => "&#x9;",
+            '\n' => "&#xA;",
+            '\r' => "&#xD;",
+            else => null,
+        };
+        if (repl) |r| {
+            if (i > chunk_start) try out.appendSlice(alloc, s[chunk_start..i]);
+            try out.appendSlice(alloc, r);
+            chunk_start = i + 1;
         }
     }
+    if (chunk_start < s.len) try out.appendSlice(alloc, s[chunk_start..]);
 }
