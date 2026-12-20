@@ -92,3 +92,72 @@ test "SIMD normalizeInput handles CRLF, UTF-8 multibyte, and huge indent clampin
     defer alloc.free(out);
     try testing.expect(std.mem.indexOf(u8, out, "¡Hola mundo 🌍") != null);
 }
+
+test "stringify preserves prolog_misc and epilog_misc in compact and pretty modes" {
+    const alloc = testing.allocator;
+    const xml =
+        \\<?xml version="1.0"?>
+        \\<!-- prolog comment -->
+        \\<?xml-stylesheet type="text/xsl" href="style.xsl"?>
+        \\<root><!-- inner --><?pi data?><child/></root>
+        \\<!-- epilog comment -->
+        \\<?after?>
+    ;
+    var doc = try zxml.parse(alloc, xml);
+    defer doc.deinit();
+
+    const compact = try zxml.stringify(alloc, &doc, .{});
+    defer alloc.free(compact);
+    try testing.expectEqualStrings(
+        \\<?xml version="1.0"?><!-- prolog comment --><?xml-stylesheet type="text/xsl" href="style.xsl"?><root><!-- inner --><?pi data?><child/></root><!-- epilog comment --><?after?>
+    , compact);
+
+    const pretty = try zxml.stringify(alloc, &doc, .{ .indent_spaces = 2 });
+    defer alloc.free(pretty);
+    try testing.expectEqualStrings(
+        "<?xml version=\"1.0\"?>\n" ++
+            "<!-- prolog comment -->\n" ++
+            "<?xml-stylesheet type=\"text/xsl\" href=\"style.xsl\"?>\n" ++
+            "<root>\n" ++
+            "  <!-- inner -->\n" ++
+            "  <?pi data?>\n" ++
+            "  <child/>\n" ++
+            "</root>\n" ++
+            "<!-- epilog comment -->\n" ++
+            "<?after?>\n",
+        pretty,
+    );
+}
+
+test "pretty-print does not corrupt mixed content containing comments or PIs" {
+    const alloc = testing.allocator;
+    var doc = try zxml.parse(alloc, "<doc><p>Hola <!-- note --><b>mundo</b><?br?>!</p></doc>");
+    defer doc.deinit();
+
+    const pretty = try zxml.stringify(alloc, &doc, .{ .indent_spaces = 2 });
+    defer alloc.free(pretty);
+    try testing.expectEqualStrings(
+        "<doc>\n" ++
+            "  <p>Hola <!-- note --><b>mundo</b><?br?>!</p>\n" ++
+            "</doc>\n",
+        pretty,
+    );
+}
+
+test "DOCTYPE internal subset discarded comments, PIs, and ATTLIST defaults do not inflate doc.node_count" {
+    const alloc = testing.allocator;
+    const xml =
+        \\<!DOCTYPE root [
+        \\  <!-- discarded dtd comment 1 -->
+        \\  <!-- discarded dtd comment 2 -->
+        \\  <?dtd-pi ignored?>
+        \\  <!ATTLIST root attr CDATA "default &amp; normalized\tval">
+        \\]>
+        \\<root><a/></root>
+    ;
+    var doc = try zxml.parse(alloc, xml);
+    defer doc.deinit();
+
+    // Only `<root>` and `<a/>` exist in the Document AST
+    try testing.expectEqual(@as(usize, 2), doc.node_count);
+}

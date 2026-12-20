@@ -19,6 +19,7 @@ pub fn build(b: *std.Build) void {
     const build_dynamic = linkage == .dynamic or linkage == .both;
 
     var static_lib_for_test: ?*std.Build.Step.Compile = null;
+    var header_installed = false;
 
     if (build_static) {
         const mod = b.createModule(.{
@@ -33,6 +34,7 @@ pub fn build(b: *std.Build) void {
             .root_module = mod,
         });
         lib.installHeader(b.path("include/zxml.h"), "zxml.h");
+        header_installed = true;
         const inst = b.addInstallArtifact(lib, .{});
         lib_step.dependOn(&inst.step);
         b.getInstallStep().dependOn(&inst.step);
@@ -52,7 +54,9 @@ pub fn build(b: *std.Build) void {
             .linkage = .dynamic,
             .root_module = mod,
         });
-        lib.installHeader(b.path("include/zxml.h"), "zxml.h");
+        if (!header_installed) {
+            lib.installHeader(b.path("include/zxml.h"), "zxml.h");
+        }
         const inst = b.addInstallArtifact(lib, .{});
         lib_step.dependOn(&inst.step);
         b.getInstallStep().dependOn(&inst.step);
@@ -108,7 +112,7 @@ pub fn build(b: *std.Build) void {
     });
     c_mod.addCSourceFile(.{
         .file = b.path("tests/c_abi_test.c"),
-        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Werror" },
+        .flags = &.{ "-std=c11", "-Wall", "-Wextra", "-Wpedantic", "-Werror" },
     });
     c_mod.addIncludePath(b.path("include"));
     const c_exe = b.addExecutable(.{

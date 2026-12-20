@@ -342,6 +342,17 @@ const Parser = struct {
     }
 
     fn parseIntSubset(self: *Parser) ParseError!void {
+        // Allocate discarded DTD comments, PIs, and ATTLIST defaults in scratch so
+        // Document.arena retains zero dead memory. Keep `node_count` active during
+        // parsing to enforce `limits.max_nodes` anti-DoS, then restore it on exit.
+        const saved_alloc = self.alloc;
+        const saved_node_count = self.node_count;
+        self.alloc = self.scratch;
+        defer {
+            self.alloc = saved_alloc;
+            self.node_count = saved_node_count;
+        }
+
         while (!self.atEof()) {
             if (self.skipS()) continue;
             if (self.peek() == ']') {

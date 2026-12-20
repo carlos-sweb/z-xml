@@ -1,48 +1,99 @@
 #include "zxml.h"
-#include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
+#define CHECK(cond)                                                               \
+    do {                                                                          \
+        if (!(cond)) {                                                            \
+            fprintf(stderr, "CHECK failed at %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+            abort();                                                              \
+        }                                                                         \
+    } while (0)
+
+static int contains_sub(zxml_str_t hay, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (hay.ptr == NULL || nlen == 0 || hay.len < nlen) return 0;
+    for (size_t i = 0; i + nlen <= hay.len; ++i) {
+        if (memcmp(hay.ptr + i, needle, nlen) == 0) return 1;
+    }
+    return 0;
+}
+
 int main(void) {
-    assert(zxml_abi_version() == 1);
+    CHECK(zxml_abi_version() == 1);
     printf("z-xml C-ABI v%u (%s)\n", zxml_abi_version(), zxml_version());
 
-    const char *xml = "<?xml version=\"1.0\"?><note id=\"1\"><to>Zig</to></note>";
+    const char *xml = "<?xml version=\"1.0\"?><!-- top --><note id=\"1\" empty=\"\"><to>Zig</to></note><!-- end -->";
     ZXmlDocument *doc = zxml_parse(xml, strlen(xml));
-    assert(doc != NULL);
+    CHECK(doc != NULL);
 
     const ZXmlNode *root = zxml_doc_root(doc);
-    assert(root != NULL && zxml_node_kind(root) == ZXML_NODE_ELEMENT);
+    CHECK(root != NULL && zxml_node_kind(root) == ZXML_NODE_ELEMENT);
     zxml_str_t rname = zxml_node_name(root);
-    assert(rname.len == 4 && memcmp(rname.ptr, "note", 4) == 0);
-    assert(zxml_node_attr_count(root) == 1);
+    CHECK(rname.ptr != NULL && rname.len == 4 && memcmp(rname.ptr, "note", 4) == 0);
+    CHECK(zxml_node_attr_count(root) == 2);
 
     zxml_str_t aval = zxml_node_attr_value(root, 0);
-    assert(aval.len == 1 && aval.ptr[0] == '1');
+    CHECK(aval.ptr != NULL && aval.len == 1 && aval.ptr[0] == '1');
 
-    assert(zxml_node_child_count(root) == 1);
+    /* Empty attribute value: non-NULL ptr with len == 0 */
+    zxml_str_t eval = zxml_node_attr_value(root, 1);
+    CHECK(eval.ptr != NULL && eval.len == 0);
+
+    /* OOB / NULL attribute queries must return {NULL, 0} */
+    zxml_str_t oob_val = zxml_node_attr_value(root, 99);
+    CHECK(oob_val.ptr == NULL && oob_val.len == 0);
+    zxml_str_t oob_name = zxml_node_attr_name(root, 99);
+    CHECK(oob_name.ptr == NULL && oob_name.len == 0);
+
+    /* Attribute lookup by name: zxml_node_attr_get */
+    zxml_str_t g_id = zxml_node_attr_get(root, "id", 2);
+    CHECK(g_id.ptr != NULL && g_id.len == 1 && g_id.ptr[0] == '1');
+    zxml_str_t g_empty = zxml_node_attr_get(root, "empty", 5);
+    CHECK(g_empty.ptr != NULL && g_empty.len == 0);
+    zxml_str_t g_miss = zxml_node_attr_get(root, "missing", 7);
+    CHECK(g_miss.ptr == NULL && g_miss.len == 0);
+    CHECK(zxml_node_attr_get(root, NULL, 5).ptr == NULL);
+    CHECK(zxml_node_attr_get(NULL, "id", 2).ptr == NULL);
+
+    /* NULL node sentinels */
+    CHECK(zxml_node_kind(NULL) == ZXML_NODE_INVALID);
+    CHECK(zxml_node_name(NULL).ptr == NULL);
+    CHECK(zxml_node_data(NULL).ptr == NULL);
+    CHECK(zxml_node_attr_name(NULL, 0).ptr == NULL);
+    CHECK(zxml_node_attr_value(NULL, 0).ptr == NULL);
+
+    CHECK(zxml_node_child_count(root) == 1);
     const ZXmlNode *to = zxml_node_child_at(root, 0);
     const ZXmlNode *txt = zxml_node_child_at(to, 0);
-    assert(zxml_node_kind(txt) == ZXML_NODE_TEXT);
+    CHECK(zxml_node_kind(txt) == ZXML_NODE_TEXT);
     zxml_str_t tdata = zxml_node_data(txt);
-    assert(tdata.len == 3 && memcmp(tdata.ptr, "Zig", 3) == 0);
+    CHECK(tdata.ptr != NULL && tdata.len == 3 && memcmp(tdata.ptr, "Zig", 3) == 0);
 
     zxml_str_t out = zxml_stringify(doc, 0, true);
-    assert(out.len > 0);
+    CHECK(out.ptr != NULL && out.len > 0);
+    CHECK(contains_sub(out, "<!-- top -->"));
+    CHECK(contains_sub(out, "<!-- end -->"));
     zxml_string_free(out);
+
+    /* zxml_stringify(NULL, ...) must return {NULL, 0} */
+    zxml_str_t null_out = zxml_stringify(NULL, 2, false);
+    CHECK(null_out.ptr == NULL && null_out.len == 0);
+    zxml_string_free(null_out);
 
     /* Huge indent_spaces must clamp safely without overflow */
     zxml_str_t clamped = zxml_stringify(doc, 999999, false);
-    assert(clamped.len > 0);
+    CHECK(clamped.ptr != NULL && clamped.len > 0);
     zxml_string_free(clamped);
     zxml_free(doc);
 
     /* Malformed XML and FFI boundary NULL checks */
     const char *bad = "<a><b></a></b>";
-    assert(zxml_parse(bad, strlen(bad)) == NULL);
-    assert(zxml_parse(NULL, 10) == NULL);
-    zxml_str_t null_str = { NULL, 10 };
-    zxml_string_free(null_str);
+    CHECK(zxml_parse(bad, strlen(bad)) == NULL);
+    CHECK(zxml_parse(NULL, 10) == NULL);
+    zxml_str_t bad_str = { NULL, 10 };
+    zxml_string_free(bad_str);
 
     printf("z-xml C-ABI assertions OK!\n");
     return 0;

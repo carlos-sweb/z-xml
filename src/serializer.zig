@@ -3,6 +3,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const limits = @import("limits.zig");
+const uni = @import("unicode.zig");
 
 pub const StringifyError = error{
     DepthLimitExceeded,
@@ -39,10 +40,23 @@ pub fn stringify(alloc: Allocator, doc: *const ast.Document, opts: StringifyOpti
         if (indent > 0) try out.append(alloc, '\n');
     }
 
+    for (doc.prolog_misc.items) |m| {
+        try writeNode(alloc, &out, m, 0, indent, indent > 0);
+    }
     if (doc.root) |root| {
-        try writeNode(alloc, &out, root, 0, indent);
+        try writeNode(alloc, &out, root, 0, indent, indent > 0);
+    }
+    for (doc.epilog_misc.items) |m| {
+        try writeNode(alloc, &out, m, 0, indent, indent > 0);
     }
     return try out.toOwnedSlice(alloc);
+}
+
+fn isAllXmlSpace(s: []const u8) bool {
+    for (s) |b| {
+        if (!uni.isXmlSpace(b)) return false;
+    }
+    return true;
 }
 
 fn writeNode(
@@ -51,11 +65,12 @@ fn writeNode(
     node: *const ast.Node,
     depth: usize,
     indent_spaces: usize,
+    pretty_line: bool,
 ) StringifyError!void {
     if (depth > limits.max_depth) return error.DepthLimitExceeded;
     switch (node.kind) {
         .element => {
-            if (indent_spaces > 0 and depth > 0) {
+            if (pretty_line and depth > 0) {
                 const pad = std.math.mul(usize, depth, indent_spaces) catch return error.OutOfMemory;
                 try out.appendNTimes(alloc, ' ', pad);
             }
@@ -70,28 +85,34 @@ fn writeNode(
             }
             if (node.children.items.len == 0) {
                 try out.appendSlice(alloc, "/>");
-                if (indent_spaces > 0) try out.append(alloc, '\n');
+                if (pretty_line) try out.append(alloc, '\n');
                 return;
             }
             try out.append(alloc, '>');
-            const has_elem_child = blk: {
-                for (node.children.items) |ch| {
-                    if (ch.kind == .element) break :blk true;
-                }
-                break :blk false;
-            };
-            if (indent_spaces > 0 and has_elem_child) try out.append(alloc, '\n');
+            var has_block_child = false;
+            var has_non_ws_text_or_cdata = false;
             for (node.children.items) |ch| {
-                try writeNode(alloc, out, ch, depth + 1, indent_spaces);
+                switch (ch.kind) {
+                    .element, .comment, .processing_instruction => has_block_child = true,
+                    .cdata => has_non_ws_text_or_cdata = true,
+                    .text => if (!isAllXmlSpace(ch.data)) {
+                        has_non_ws_text_or_cdata = true;
+                    },
+                }
             }
-            if (indent_spaces > 0 and has_elem_child) {
+            const indent_children = indent_spaces > 0 and has_block_child and !has_non_ws_text_or_cdata;
+            if (indent_children) try out.append(alloc, '\n');
+            for (node.children.items) |ch| {
+                try writeNode(alloc, out, ch, depth + 1, indent_spaces, indent_children);
+            }
+            if (indent_children) {
                 const pad = std.math.mul(usize, depth, indent_spaces) catch return error.OutOfMemory;
                 try out.appendNTimes(alloc, ' ', pad);
             }
             try out.appendSlice(alloc, "</");
             try out.appendSlice(alloc, node.name);
             try out.append(alloc, '>');
-            if (indent_spaces > 0) try out.append(alloc, '\n');
+            if (pretty_line) try out.append(alloc, '\n');
         },
         .text => try escapeText(alloc, out, node.data),
         .cdata => {
@@ -100,11 +121,20 @@ fn writeNode(
             try out.appendSlice(alloc, "]]>");
         },
         .comment => {
+            if (pretty_line and depth > 0) {
+                const pad = std.math.mul(usize, depth, indent_spaces) catch return error.OutOfMemory;
+                try out.appendNTimes(alloc, ' ', pad);
+            }
             try out.appendSlice(alloc, "<!--");
             try out.appendSlice(alloc, node.data);
             try out.appendSlice(alloc, "-->");
+            if (pretty_line) try out.append(alloc, '\n');
         },
         .processing_instruction => {
+            if (pretty_line and depth > 0) {
+                const pad = std.math.mul(usize, depth, indent_spaces) catch return error.OutOfMemory;
+                try out.appendNTimes(alloc, ' ', pad);
+            }
             try out.appendSlice(alloc, "<?");
             try out.appendSlice(alloc, node.name);
             if (node.data.len > 0) {
@@ -112,6 +142,7 @@ fn writeNode(
                 try out.appendSlice(alloc, node.data);
             }
             try out.appendSlice(alloc, "?>");
+            if (pretty_line) try out.append(alloc, '\n');
         },
     }
 }
