@@ -88,10 +88,43 @@ int main(void) {
     zxml_string_free(clamped);
     zxml_free(doc);
 
-    /* Malformed XML and FFI boundary NULL checks */
-    const char *bad = "<a><b></a></b>";
+    /* Malformed XML populates thread-local diagnostic (with CRLF line/col accuracy) */
+    const char *bad = "<root>\r\n  <a>\r\n  </b>\r\n</root>";
     CHECK(zxml_parse(bad, strlen(bad)) == NULL);
+    CHECK(zxml_last_error_code() == ZXML_ERR_MISMATCHED_TAG);
+    CHECK(strcmp(zxml_error_name(ZXML_ERR_MISMATCHED_TAG), "MISMATCHED_TAG") == 0);
+    CHECK(strstr(zxml_last_error_message(), "MISMATCHED_TAG") != NULL);
+
+    zxml_error_info_t info;
+    CHECK(zxml_last_error_info(&info) == true);
+    CHECK(info.code == ZXML_ERR_MISMATCHED_TAG);
+    CHECK(strcmp(info.name, "MISMATCHED_TAG") == 0);
+    CHECK(info.line == 3);
+    CHECK(info.column >= 3);
+    CHECK(info.offset >= 15 && info.offset <= 19);
+    CHECK(zxml_last_error_info(NULL) == false);
+
+    /* zxml_validate clears last_err on valid XML and populates it on invalid XML */
+    CHECK(zxml_validate("<ok/>", 5) == true);
+    CHECK(zxml_last_error_code() == ZXML_ERR_OK);
+    CHECK(zxml_last_error_info(&info) == false);
+    CHECK(strcmp(zxml_last_error_message(), "") == 0);
+
+    const char *dup = "<a x=\"1\" x=\"2\"/>";
+    CHECK(zxml_validate(dup, strlen(dup)) == false);
+    CHECK(zxml_last_error_code() == ZXML_ERR_DUPLICATE_ATTRIBUTE);
+    CHECK(zxml_last_error_info(&info) == true);
+    CHECK(strcmp(info.name, "DUPLICATE_ATTRIBUTE") == 0);
+    CHECK(info.line == 1);
+
+    /* FFI boundary NULL checks set INVALID_ARGUMENT */
     CHECK(zxml_parse(NULL, 10) == NULL);
+    CHECK(zxml_last_error_code() == ZXML_ERR_INVALID_ARGUMENT);
+    CHECK(zxml_validate(NULL, 5) == false);
+    CHECK(zxml_last_error_code() == ZXML_ERR_INVALID_ARGUMENT);
+    CHECK(zxml_stringify(NULL, 2, false).ptr == NULL);
+    CHECK(zxml_last_error_code() == ZXML_ERR_INVALID_ARGUMENT);
+
     zxml_str_t bad_str = { NULL, 10 };
     zxml_string_free(bad_str);
 

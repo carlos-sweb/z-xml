@@ -2,6 +2,7 @@
 //! branchless ASCII lookup tables, and SIMD-accelerated UTF-8 / UTF-16 normalization.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const diagnostic = @import("diagnostic.zig");
 
 pub const Decoded = struct {
     cp: u21,
@@ -121,12 +122,23 @@ pub fn isNameChar(cp: u21) bool {
 /// Temporary UTF-16 transcode buffers are allocated in `scratch`; the returned
 /// normalized UTF-8 buffer is always owned by `doc_alloc`.
 pub fn normalizeInput(doc_alloc: Allocator, scratch: Allocator, raw: []const u8) ![]u8 {
+    return normalizeInputWithLoc(doc_alloc, scratch, raw, null);
+}
+
+/// Same as `normalizeInput`, but populates `err_loc` on `InvalidUtf8` / `InvalidXmlChar`
+/// with 1-based `(line, column)` and the 0-based byte offset in the normalized UTF-8 stream.
+pub fn normalizeInputWithLoc(
+    doc_alloc: Allocator,
+    scratch: Allocator,
+    raw: []const u8,
+    err_loc: ?*diagnostic.Location,
+) ![]u8 {
     // 1. Detect UTF-16 BOM and transcode to UTF-8 in `scratch` if needed
     var utf8_slice: []const u8 = raw;
     if (raw.len >= 2 and raw[0] == 0xFE and raw[1] == 0xFF) {
-        utf8_slice = try decodeUtf16ToUtf8(scratch, raw[2..], .big);
+        utf8_slice = try decodeUtf16ToUtf8(scratch, raw[2..], .big, err_loc);
     } else if (raw.len >= 2 and raw[0] == 0xFF and raw[1] == 0xFE) {
-        utf8_slice = try decodeUtf16ToUtf8(scratch, raw[2..], .little);
+        utf8_slice = try decodeUtf16ToUtf8(scratch, raw[2..], .little, err_loc);
     } else if (raw.len >= 3 and raw[0] == 0xEF and raw[1] == 0xBB and raw[2] == 0xBF) {
         utf8_slice = raw[3..];
     }
@@ -158,12 +170,30 @@ pub fn normalizeInput(doc_alloc: Allocator, scratch: Allocator, raw: []const u8)
         // Fallback: process the full 16-byte window in scalar to avoid re-scanning
         const chunk_end = i + 16;
         while (i < chunk_end and i < utf8_slice.len) {
-            try stepScalar(doc_alloc, utf8_slice, &i, &out, &has_cr, &chunk_start);
+            stepScalar(doc_alloc, utf8_slice, &i, &out, &has_cr, &chunk_start) catch |err| {
+                if (err_loc) |loc| {
+                    var computed = diagnostic.computeLineCol(utf8_slice, i);
+                    if (has_cr) {
+                        computed.offset = out.items.len + (i - chunk_start);
+                    }
+                    loc.* = computed;
+                }
+                return err;
+            };
         }
     }
 
     while (i < utf8_slice.len) {
-        try stepScalar(doc_alloc, utf8_slice, &i, &out, &has_cr, &chunk_start);
+        stepScalar(doc_alloc, utf8_slice, &i, &out, &has_cr, &chunk_start) catch |err| {
+            if (err_loc) |loc| {
+                var computed = diagnostic.computeLineCol(utf8_slice, i);
+                if (has_cr) {
+                    computed.offset = out.items.len + (i - chunk_start);
+                }
+                loc.* = computed;
+            }
+            return err;
+        };
     }
 
     if (!has_cr) {
@@ -208,8 +238,16 @@ inline fn stepScalar(
     i.* += d.len;
 }
 
-fn decodeUtf16ToUtf8(alloc: Allocator, bytes: []const u8, endian: std.builtin.Endian) ![]u8 {
-    if (bytes.len % 2 != 0) return error.InvalidUtf8;
+fn decodeUtf16ToUtf8(
+    alloc: Allocator,
+    bytes: []const u8,
+    endian: std.builtin.Endian,
+    err_loc: ?*diagnostic.Location,
+) ![]u8 {
+    if (bytes.len % 2 != 0) {
+        if (err_loc) |loc| loc.* = .{ .offset = 0, .line = 1, .column = 1 };
+        return error.InvalidUtf8;
+    }
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
     try out.ensureTotalCapacity(alloc, bytes.len / 2);
@@ -224,23 +262,36 @@ fn decodeUtf16ToUtf8(alloc: Allocator, bytes: []const u8, endian: std.builtin.En
 
         var cp: u21 = undefined;
         if (w0 >= 0xD800 and w0 <= 0xDBFF) {
-            if (i + 2 > bytes.len) return error.InvalidUtf8;
+            if (i + 2 > bytes.len) {
+                if (err_loc) |loc| loc.* = diagnostic.computeLineCol(out.items, out.items.len);
+                return error.InvalidUtf8;
+            }
             const w1: u16 = if (endian == .big)
                 (@as(u16, bytes[i]) << 8) | bytes[i + 1]
             else
                 (@as(u16, bytes[i + 1]) << 8) | bytes[i];
             i += 2;
-            if (w1 < 0xDC00 or w1 > 0xDFFF) return error.InvalidUtf8;
+            if (w1 < 0xDC00 or w1 > 0xDFFF) {
+                if (err_loc) |loc| loc.* = diagnostic.computeLineCol(out.items, out.items.len);
+                return error.InvalidUtf8;
+            }
             cp = 0x10000 + ((@as(u21, w0 - 0xD800) << 10) | @as(u21, w1 - 0xDC00));
         } else if (w0 >= 0xDC00 and w0 <= 0xDFFF) {
+            if (err_loc) |loc| loc.* = diagnostic.computeLineCol(out.items, out.items.len);
             return error.InvalidUtf8;
         } else {
             cp = w0;
         }
 
-        if (!isXmlChar(cp)) return error.InvalidXmlChar;
+        if (!isXmlChar(cp)) {
+            if (err_loc) |loc| loc.* = diagnostic.computeLineCol(out.items, out.items.len);
+            return error.InvalidXmlChar;
+        }
         var buf: [4]u8 = undefined;
-        const n = std.unicode.utf8Encode(cp, &buf) catch return error.InvalidUtf8;
+        const n = std.unicode.utf8Encode(cp, &buf) catch {
+            if (err_loc) |loc| loc.* = diagnostic.computeLineCol(out.items, out.items.len);
+            return error.InvalidUtf8;
+        };
         try out.appendSlice(alloc, buf[0..n]);
     }
     return try out.toOwnedSlice(alloc);

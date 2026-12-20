@@ -161,3 +161,50 @@ test "DOCTYPE internal subset discarded comments, PIs, and ATTLIST defaults do n
     // Only `<root>` and `<a/>` exist in the Document AST
     try testing.expectEqual(@as(usize, 2), doc.node_count);
 }
+
+test "structured Diagnostic reports code, line, column, normalized offset (CRLF), and validate" {
+    const alloc = testing.allocator;
+
+    // 1. validate & validateWithDiagnostic clear diag on valid XML
+    var ok_diag = zxml.Diagnostic{ .code = .mismatched_tag, .line = 5, .column = 5, .offset = 5 };
+    try zxml.validate(alloc, "<root><ok/></root>");
+    try zxml.validateWithDiagnostic(alloc, "<root><ok/></root>", &ok_diag);
+    try testing.expectEqual(zxml.ErrorCode.ok, ok_diag.code);
+    try testing.expectEqual(@as(u32, 0), ok_diag.line);
+
+    // 2. CRLF multiline XML: line and column are exact; offset refers to normalized UTF-8 buffer
+    // Original:   "<root>\r\n  <a>\r\n  </b>\r\n</root>"
+    // Normalized: "<root>\n  <a>\n  </b>\n</root>"
+    //              0123456 789012 345678
+    // `</b>` starts on line 3, col 3 (normalized offset 15..19)
+    const crlf_bad = "<root>\r\n  <a>\r\n  </b>\r\n</root>";
+    var d1: zxml.Diagnostic = .{};
+    try testing.expectError(error.MismatchedTag, zxml.parseWithDiagnostic(alloc, crlf_bad, &d1));
+    try testing.expectEqual(zxml.ErrorCode.mismatched_tag, d1.code);
+    try testing.expectEqualStrings("MISMATCHED_TAG", zxml.diagnostic.codeName(d1.code));
+    try testing.expectEqual(@as(u32, 3), d1.line);
+    try testing.expect(d1.column >= 3);
+    // In normalized buffer, "<root>\n  <a>\n" is 13 bytes (vs 15 in raw CRLF)
+    try testing.expect(d1.offset >= 15 and d1.offset <= 19);
+
+    var msg_buf: [256]u8 = undefined;
+    const msg = zxml.diagnostic.formatMessage(&msg_buf, d1);
+    try testing.expect(std.mem.indexOf(u8, msg, "XML [MISMATCHED_TAG] at 3:") != null);
+
+    // 3. Illegal XML 1.0 character on line 2 with CRLF -> INVALID_XML_CHAR
+    // Normalized: "<a/>\n\x01" -> line 2, col 1, normalized offset 5
+    const bad_chr = "<a/>\r\n\x01";
+    var d2: zxml.Diagnostic = .{};
+    try testing.expectError(error.InvalidXmlChar, zxml.validateWithDiagnostic(alloc, bad_chr, &d2));
+    try testing.expectEqual(zxml.ErrorCode.invalid_xml_char, d2.code);
+    try testing.expectEqual(@as(u32, 2), d2.line);
+    try testing.expectEqual(@as(u32, 1), d2.column);
+    try testing.expectEqual(@as(usize, 5), d2.offset);
+
+    // 4. Duplicate attribute on line 2 -> DUPLICATE_ATTRIBUTE
+    const dup_attr = "<root>\n  <item k=\"1\" k=\"2\"/>\n</root>";
+    var d3: zxml.Diagnostic = .{};
+    try testing.expectError(error.DuplicateAttribute, zxml.parseWithDiagnostic(alloc, dup_attr, &d3));
+    try testing.expectEqual(zxml.ErrorCode.duplicate_attribute, d3.code);
+    try testing.expectEqual(@as(u32, 2), d3.line);
+}

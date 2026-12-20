@@ -6,6 +6,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const limits = @import("limits.zig");
 const uni = @import("unicode.zig");
+const diagnostic = @import("diagnostic.zig");
 
 pub const ParseError = error{
     InputTooLarge,
@@ -40,8 +41,49 @@ const EntityDef = struct {
     is_unparsed: bool = false,
 };
 
+pub fn errorToCode(err: ParseError) diagnostic.ErrorCode {
+    return switch (err) {
+        error.InputTooLarge => .input_too_large,
+        error.InvalidUtf8 => .invalid_utf8,
+        error.InvalidXmlChar => .invalid_xml_char,
+        error.UnexpectedEof => .unexpected_eof,
+        error.UnexpectedToken => .unexpected_token,
+        error.InvalidXmlDecl => .invalid_xml_decl,
+        error.InvalidName => .invalid_name,
+        error.InvalidComment => .invalid_comment,
+        error.InvalidPI => .invalid_pi,
+        error.InvalidCdata => .invalid_cdata,
+        error.InvalidDoctype => .invalid_doctype,
+        error.InvalidEntityRef => .invalid_entity_ref,
+        error.InvalidCharRef => .invalid_char_ref,
+        error.DuplicateAttribute => .duplicate_attribute,
+        error.MismatchedTag => .mismatched_tag,
+        error.IllegalCdataEndInText => .illegal_cdata_end_in_text,
+        error.UnescapedLessThanInAttr => .unescaped_less_than_in_attr,
+        error.MissingRootElement => .missing_root_element,
+        error.TrailingContent => .trailing_content,
+        error.DepthLimitExceeded => .depth_limit_exceeded,
+        error.NodeLimitExceeded => .node_limit_exceeded,
+        error.EntityExpansionLimitExceeded => .entity_expansion_limit_exceeded,
+        error.RecursiveEntity => .recursive_entity,
+        error.OutOfMemory => .out_of_memory,
+    };
+}
+
 pub fn parse(backing_alloc: Allocator, raw_input: []const u8) ParseError!ast.Document {
-    if (raw_input.len > limits.max_input_bytes) return error.InputTooLarge;
+    return parseWithDiagnostic(backing_alloc, raw_input, null);
+}
+
+pub fn parseWithDiagnostic(
+    backing_alloc: Allocator,
+    raw_input: []const u8,
+    diag: ?*diagnostic.Diagnostic,
+) ParseError!ast.Document {
+    if (diag) |d| d.* = .{};
+    if (raw_input.len > limits.max_input_bytes) {
+        if (diag) |d| d.* = .{ .code = .input_too_large, .offset = limits.max_input_bytes };
+        return error.InputTooLarge;
+    }
     var doc = ast.Document.init(backing_alloc);
     errdefer doc.deinit();
 
@@ -50,10 +92,31 @@ pub fn parse(backing_alloc: Allocator, raw_input: []const u8) ParseError!ast.Doc
     const scratch = scratch_arena.allocator();
 
     const alloc = doc.allocator();
-    const input = uni.normalizeInput(alloc, scratch, raw_input) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidXmlChar => return error.InvalidXmlChar,
-        else => return error.InvalidUtf8,
+    var norm_loc: diagnostic.Location = .{};
+    const input = uni.normalizeInputWithLoc(
+        alloc,
+        scratch,
+        raw_input,
+        if (diag != null) &norm_loc else null,
+    ) catch |err| {
+        const mapped: ParseError = switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidXmlChar => error.InvalidXmlChar,
+            else => error.InvalidUtf8,
+        };
+        if (diag) |d| {
+            const code = errorToCode(mapped);
+            d.* = if (code == .out_of_memory)
+                .{ .code = code }
+            else
+                .{
+                    .code = code,
+                    .offset = norm_loc.offset,
+                    .line = norm_loc.line,
+                    .column = norm_loc.column,
+                };
+        }
+        return mapped;
     };
 
     var p = Parser{
@@ -64,7 +127,12 @@ pub fn parse(backing_alloc: Allocator, raw_input: []const u8) ParseError!ast.Doc
         .pos = 0,
     };
 
-    try p.parseDocument();
+    p.parseDocument() catch |err| {
+        if (diag) |d| {
+            d.* = diagnostic.Diagnostic.fromInput(errorToCode(err), input, p.pos);
+        }
+        return err;
+    };
     doc.node_count = p.node_count;
     return doc;
 }

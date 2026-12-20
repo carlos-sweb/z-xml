@@ -1,6 +1,6 @@
 .{
     .name = .zxml,
-    .version = "0.1.2",
+    .version = "0.1.3",
     .minimum_zig_version = "0.17.0",
     .fingerprint = 0xeb739e9599241cf4,
     .paths = .{
