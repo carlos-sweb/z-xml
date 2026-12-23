@@ -73,6 +73,15 @@ pub fn build(b: *std.Build) void {
         });
         const t = b.addTest(.{ .root_module = t_mod });
         test_step.dependOn(&b.addRunArtifact(t).step);
+
+        const c_unit = b.addTest(.{
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/c_api.zig"),
+                .target = target,
+                .optimize = optimize,
+            }),
+        });
+        test_step.dependOn(&b.addRunArtifact(c_unit).step);
     }
 
     // Official W3C XML 1.0 Conformance Suite runner (xmltest + oasis standalone)

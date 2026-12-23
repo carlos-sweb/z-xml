@@ -152,7 +152,9 @@ pub fn computeLineCol(input: []const u8, raw_offset: usize) Location {
                 i += 1;
             }
         } else {
-            col +|= 1;
+            if ((b & 0xC0) != 0x80) {
+                col +|= 1;
+            }
             i += 1;
         }
     }

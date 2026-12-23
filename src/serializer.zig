@@ -103,6 +103,7 @@ fn writeNode(
             const indent_children = indent_spaces > 0 and has_block_child and !has_non_ws_text_or_cdata;
             if (indent_children) try out.append(alloc, '\n');
             for (node.children.items) |ch| {
+                if (indent_children and ch.kind == .text and isAllXmlSpace(ch.data)) continue;
                 try writeNode(alloc, out, ch, depth + 1, indent_spaces, indent_children);
             }
             if (indent_children) {
@@ -154,6 +155,7 @@ fn escapeText(alloc: Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8)
             '&' => "&amp;",
             '<' => "&lt;",
             '>' => "&gt;",
+            '\r' => "&#xD;",
             else => null,
         };
         if (repl) |r| {

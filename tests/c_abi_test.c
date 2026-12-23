@@ -128,6 +128,45 @@ int main(void) {
     zxml_str_t bad_str = { NULL, 10 };
     zxml_string_free(bad_str);
 
+    /* Pretty-print skips whitespace-only text nodes without duplicating indent */
+    const char *indented = "<root>\n  <a/>\n</root>";
+    ZXmlDocument *idoc = zxml_parse(indented, strlen(indented));
+    CHECK(idoc != NULL);
+    zxml_str_t ipretty = zxml_stringify(idoc, 2, false);
+    const char *expected_pretty = "<root>\n  <a/>\n</root>\n";
+    CHECK(ipretty.ptr != NULL && ipretty.len == strlen(expected_pretty) &&
+          memcmp(ipretty.ptr, expected_pretty, ipretty.len) == 0);
+    zxml_string_free(ipretty);
+    zxml_free(idoc);
+
+    /* CR in text round-trips as &#xD; */
+    const char *cr_xml = "<a>x&#xD;y</a>";
+    ZXmlDocument *cdoc = zxml_parse(cr_xml, strlen(cr_xml));
+    CHECK(cdoc != NULL);
+    zxml_str_t cout = zxml_stringify(cdoc, 0, false);
+    CHECK(cout.ptr != NULL && cout.len == strlen(cr_xml) &&
+          memcmp(cout.ptr, cr_xml, cout.len) == 0);
+    zxml_string_free(cout);
+    zxml_free(cdoc);
+
+    /* Internal entity with ]]> (no < or &) fails with ILLEGAL_CDATA_END_IN_TEXT */
+    const char *ent_bad = "<!DOCTYPE r [<!ENTITY e \"a]]>b\">]><r>&e;</r>";
+    CHECK(zxml_validate(ent_bad, strlen(ent_bad)) == false);
+    CHECK(zxml_last_error_code() == ZXML_ERR_ILLEGAL_CDATA_END_IN_TEXT);
+
+    /* Unclosed start-tag at EOF fails with UNEXPECTED_EOF */
+    CHECK(zxml_validate("<root", 5) == false);
+    CHECK(zxml_last_error_code() == ZXML_ERR_UNEXPECTED_EOF);
+    CHECK(zxml_validate("<root a=\"1\"", 11) == false);
+    CHECK(zxml_last_error_code() == ZXML_ERR_UNEXPECTED_EOF);
+
+    /* UTF-8 emoji column is counted in codepoints (<a> = 3, 😀 = 1, \x01 = col 5) */
+    const char *emoji_bad = "<a>\xF0\x9F\x98\x80\x01</a>";
+    CHECK(zxml_validate(emoji_bad, strlen(emoji_bad)) == false);
+    CHECK(zxml_last_error_code() == ZXML_ERR_INVALID_XML_CHAR);
+    CHECK(zxml_last_error_info(&info) == true);
+    CHECK(info.line == 1 && info.column == 5);
+
     printf("z-xml C-ABI assertions OK!\n");
     return 0;
 }

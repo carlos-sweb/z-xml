@@ -783,6 +783,7 @@ const Parser = struct {
 
         // Attributes: (S Attribute)* S?
         var attr_set: std.StringHashMapUnmanaged(void) = .empty;
+        var closed_start_tag = false;
         while (!self.atEof()) {
             const had_s = self.skipS();
             if (self.startsWith("/>")) {
@@ -791,6 +792,7 @@ const Parser = struct {
             }
             if (self.peek() == '>') {
                 self.pos += 1;
+                closed_start_tag = true;
                 break;
             }
             if (!had_s) return error.UnexpectedToken;
@@ -819,6 +821,7 @@ const Parser = struct {
             const attr_val = try self.parseAttributeValue();
             try elem.attrs.append(self.alloc, .{ .name = attr_name, .value = attr_val });
         }
+        if (!closed_start_tag) return error.UnexpectedEof;
 
         // Element content until `</tag_name S?>`
         try self.parseContent(elem, true);
@@ -972,6 +975,7 @@ const Parser = struct {
                                 }
                                 try self.parseContent(parent, false);
                             } else {
+                                if (std.mem.indexOf(u8, edef.value, "]]>") != null) return error.IllegalCdataEndInText;
                                 try text_buf.appendSlice(self.scratch, edef.value);
                             }
                         }
@@ -1009,7 +1013,7 @@ const Parser = struct {
         if (self.entity_stack.items.len >= limits.max_entity_depth) return error.EntityExpansionLimitExceeded;
         self.entity_expansions += 1;
         if (self.entity_expansions > limits.max_entity_expansions) return error.EntityExpansionLimitExceeded;
-        self.expanded_bytes += add_bytes;
+        self.expanded_bytes +|= add_bytes;
         if (self.expanded_bytes > limits.max_expanded_bytes) return error.EntityExpansionLimitExceeded;
         try self.entity_stack.append(self.scratch, name);
     }

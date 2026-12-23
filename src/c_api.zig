@@ -138,8 +138,11 @@ pub export fn zxml_stringify(doc: ?*const zxml.Document, indent_spaces: usize, i
     const s = zxml.stringify(alloc, d, .{
         .indent_spaces = clamped,
         .include_declaration = include_decl,
-    }) catch {
-        last_err.setCode(.out_of_memory);
+    }) catch |err| {
+        last_err.setCode(switch (err) {
+            error.DepthLimitExceeded => .depth_limit_exceeded,
+            error.OutOfMemory => .out_of_memory,
+        });
         return null_str;
     };
     return if (s.len == 0) empty_str else .{ .ptr = s.ptr, .len = s.len };
@@ -209,4 +212,27 @@ pub export fn zxml_node_child_at(node: ?*const zxml.Node, index: usize) callconv
     const n = node orelse return null;
     if (index >= n.children.items.len) return null;
     return n.children.items[index];
+}
+
+test "zxml_stringify maps DepthLimitExceeded to ZXML_ERR_DEPTH_LIMIT_EXCEEDED" {
+    const t_alloc = std.testing.allocator;
+    var doc = zxml.Document.init(t_alloc);
+    defer doc.deinit();
+    const da = doc.allocator();
+
+    // Create depth = max_depth + 2 so writeNode hits `depth > limits.max_depth`
+    var cur = try da.create(zxml.Node);
+    cur.* = .{ .kind = .element, .name = "n" };
+    doc.root = cur;
+    for (0..zxml.limits.max_depth + 1) |_| {
+        const child = try da.create(zxml.Node);
+        child.* = .{ .kind = .element, .name = "n" };
+        try cur.children.append(da, child);
+        cur = child;
+    }
+
+    const res = zxml_stringify(&doc, 0, false);
+    try std.testing.expect(res.ptr == null and res.len == 0);
+    try std.testing.expectEqual(@backingInt(zxml.ErrorCode.depth_limit_exceeded), zxml_last_error_code());
+    try std.testing.expectEqual(@as(u32, 20), zxml_last_error_code());
 }

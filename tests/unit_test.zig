@@ -208,3 +208,97 @@ test "structured Diagnostic reports code, line, column, normalized offset (CRLF)
     try testing.expectEqual(zxml.ErrorCode.duplicate_attribute, d3.code);
     try testing.expectEqual(@as(u32, 2), d3.line);
 }
+
+test "pretty-print skips whitespace-only text nodes when re-serializing indented XML while preserving mixed content" {
+    const alloc = testing.allocator;
+
+    var doc = try zxml.parse(alloc, "<root>\n  <a/>\n</root>");
+    defer doc.deinit();
+
+    const pretty = try zxml.stringify(alloc, &doc, .{ .indent_spaces = 2 });
+    defer alloc.free(pretty);
+    try testing.expectEqualStrings("<root>\n  <a/>\n</root>\n", pretty);
+
+    // Re-serializing a second time must be idempotent
+    var doc2 = try zxml.parse(alloc, pretty);
+    defer doc2.deinit();
+    const pretty2 = try zxml.stringify(alloc, &doc2, .{ .indent_spaces = 2 });
+    defer alloc.free(pretty2);
+    try testing.expectEqualStrings(pretty, pretty2);
+
+    // Mixed content must remain untouched
+    var mixed = try zxml.parse(alloc, "<p>hi <b>you</b></p>");
+    defer mixed.deinit();
+    const mixed_out = try zxml.stringify(alloc, &mixed, .{ .indent_spaces = 2 });
+    defer alloc.free(mixed_out);
+    try testing.expectEqualStrings("<p>hi <b>you</b></p>\n", mixed_out);
+}
+
+test "escapeText encodes CR as &#xD; so text round-trips through stringify and parse" {
+    const alloc = testing.allocator;
+    var doc = try zxml.parse(alloc, "<a>x&#xD;y</a>");
+    defer doc.deinit();
+    try testing.expectEqualStrings("x\ry", doc.root.?.children.items[0].data);
+
+    const out = try zxml.stringify(alloc, &doc, .{});
+    defer alloc.free(out);
+    try testing.expectEqualStrings("<a>x&#xD;y</a>", out);
+
+    var roundtrip = try zxml.parse(alloc, out);
+    defer roundtrip.deinit();
+    try testing.expectEqualStrings("x\ry", roundtrip.root.?.children.items[0].data);
+}
+
+test "internal entity containing ]]> without < or & is rejected" {
+    const alloc = testing.allocator;
+    const xml = "<!DOCTYPE r [<!ENTITY e \"a]]>b\">]><r>&e;</r>";
+    try testing.expectError(error.IllegalCdataEndInText, zxml.parse(alloc, xml));
+}
+
+test "unclosed start-tag at EOF reports UnexpectedEof" {
+    const alloc = testing.allocator;
+    try testing.expectError(error.UnexpectedEof, zxml.parse(alloc, "<root"));
+    try testing.expectError(error.UnexpectedEof, zxml.parse(alloc, "<root a=\"1\""));
+}
+
+test "stringify returns DepthLimitExceeded when AST exceeds max_depth" {
+    const alloc = testing.allocator;
+    var doc = zxml.Document.init(alloc);
+    defer doc.deinit();
+    const da = doc.allocator();
+
+    var cur = try da.create(zxml.Node);
+    cur.* = .{ .kind = .element, .name = "n" };
+    doc.root = cur;
+    for (0..zxml.limits.max_depth + 1) |_| {
+        const child = try da.create(zxml.Node);
+        child.* = .{ .kind = .element, .name = "n" };
+        try cur.children.append(da, child);
+        cur = child;
+    }
+
+    try testing.expectError(error.DepthLimitExceeded, zxml.stringify(alloc, &doc, .{}));
+}
+
+test "computeLineCol measures column in Unicode codepoints rather than UTF-8 bytes" {
+    // "café\x01": 'c'(1) 'a'(2) 'f'(3) 'é'(4, 2 bytes) '\x01'(5, byte offset 5)
+    const accented = "café\x01";
+    const loc1 = zxml.diagnostic.computeLineCol(accented, 5);
+    try testing.expectEqual(@as(u32, 1), loc1.line);
+    try testing.expectEqual(@as(u32, 5), loc1.column);
+
+    // "a😀b\n€!": line 1 has 'a'(1) '😀'(2, 4 bytes) 'b'(3); line 2 has '€'(1, 3 bytes) '!'(2)
+    const emoji = "a😀b\n€!";
+    const loc_b = zxml.diagnostic.computeLineCol(emoji, 5);
+    try testing.expectEqual(@as(u32, 1), loc_b.line);
+    try testing.expectEqual(@as(u32, 3), loc_b.column);
+    const loc_bang = zxml.diagnostic.computeLineCol(emoji, 10);
+    try testing.expectEqual(@as(u32, 2), loc_bang.line);
+    try testing.expectEqual(@as(u32, 2), loc_bang.column);
+
+    // End-to-end diagnostic via parseWithDiagnostic on invalid XML char after emoji
+    var diag: zxml.Diagnostic = .{};
+    try testing.expectError(error.InvalidXmlChar, zxml.parseWithDiagnostic(testing.allocator, "<a>😀\x01</a>", &diag));
+    try testing.expectEqual(@as(u32, 1), diag.line);
+    try testing.expectEqual(@as(u32, 5), diag.column);
+}
